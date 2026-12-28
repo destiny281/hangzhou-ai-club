@@ -95,7 +95,16 @@ def main():
     for rec in fetch_records(token, ACTIVITY_TABLE):
         f = rec.get('fields') or {}
         issue = clean_text(f.get('活动期数'))
-        date_raw = clean_text(f.get('活动日期'))
+        raw_date = f.get('活动日期')
+        if isinstance(raw_date, (int, float)):
+            ts = float(raw_date)
+            if ts > 1e11:
+                ts /= 1000.0
+            import datetime
+            date = datetime.datetime.fromtimestamp(
+                ts, datetime.timezone(datetime.timedelta(hours=8))).strftime('%Y-%m-%d')
+        else:
+            date = clean_text(raw_date)[:10]
         title = clean_text(f.get('活动主题'))
         desc = clean_text(f.get('主题描述'))
         speaker_ids = f.get('主讲老师') or []
@@ -109,7 +118,6 @@ def main():
                 break
         if not title or '待定' in title:
             continue
-        date = date_raw[:10]
         if len(date) != 10:
             continue
         events.append({
