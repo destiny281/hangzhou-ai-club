@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """从飞书多维表格拉取活动数据，更新官网 index.html 中的 const events 数组。
 
+同步字段：issue / date / title / desc / speaker / speakerBio / time
 环境变量：
   FEISHU_APP_ID / FEISHU_APP_SECRET  （必填，飞书自建应用凭证）
   FEISHU_BASE_TOKEN                  （可选，默认杭州AI研习社 Base）
@@ -8,6 +9,7 @@
   FEISHU_TEACHER_TABLE               （可选，默认讲师介绍表）
   INDEX_PATH                         （可选，默认 index.html）
 """
+import datetime
 import json
 import os
 import sys
@@ -22,6 +24,7 @@ BASE_TOKEN = os.environ.get('FEISHU_BASE_TOKEN', 'I1JbbL0XXaoFIGsBMlvcPgmAnjg')
 ACTIVITY_TABLE = os.environ.get('FEISHU_ACTIVITY_TABLE', 'tblB386GfKT8yZSO')
 TEACHER_TABLE = os.environ.get('FEISHU_TEACHER_TABLE', 'tbls1pI1KMeFrq88')
 INDEX_PATH = os.environ.get('INDEX_PATH', 'index.html')
+DEFAULT_TIME = '下午 14:00-16:30'
 
 
 def api(method, path, token=None, data=None):
@@ -66,20 +69,35 @@ def fetch_records(token, table_id):
 
 
 def clean_text(value):
+    """把飞书文本/富文本/公式字段统一转成单行纯文本。"""
     if value is None:
         return ''
     if isinstance(value, str):
-        return value.replace('\r', '').replace('\n', ' ').strip()
+        return ' '.join(value.replace('\r', '').split()).strip()
+    if isinstance(value, (int, float)):
+        return str(value)
     if isinstance(value, list):
-        return ' '.join(clean_text(x) for x in value).strip()
+        return clean_text(' '.join(clean_text(x) for x in value))
     if isinstance(value, dict):
-        return clean_text(value.get('text') or value.get('value') or '')
+        return clean_text(value.get('text') or value.get('value') or value.get('name') or '')
     return str(value).strip()
+
+
+def parse_date(raw):
+    if isinstance(raw, (int, float)):
+        ts = float(raw)
+        if ts > 1e11:
+            ts /= 1000.0
+        return datetime.datetime.fromtimestamp(
+            ts, datetime.timezone(datetime.timedelta(hours=8))).strftime('%Y-%m-%d')
+    return clean_text(raw)[:10]
 
 
 def main():
     token = get_token()
+
     teachers = {}
+    teacher_bios = {}
     teacher_table_ok = True
     try:
         for rec in fetch_records(token, TEACHER_TABLE):
@@ -87,45 +105,52 @@ def main():
             name = clean_text(f.get('讲师姓名')) or clean_text(f.get('姓名'))
             if name:
                 teachers[rec['record_id']] = name
+                teacher_bios[rec['record_id']] = clean_text(f.get('介绍'))
     except RuntimeError as exc:
         teacher_table_ok = False
-        print(f'WARNING: teacher table unavailable ({exc}); keeping existing speaker names.', file=sys.stderr)
+        print(f'WARNING: teacher table unavailable ({exc}); using inline speaker fields.', file=sys.stderr)
 
     events = []
     for rec in fetch_records(token, ACTIVITY_TABLE):
         f = rec.get('fields') or {}
-        issue = clean_text(f.get('活动期数'))
-        raw_date = f.get('活动日期')
-        if isinstance(raw_date, (int, float)):
-            ts = float(raw_date)
-            if ts > 1e11:
-                ts /= 1000.0
-            import datetime
-            date = datetime.datetime.fromtimestamp(
-                ts, datetime.timezone(datetime.timedelta(hours=8))).strftime('%Y-%m-%d')
-        else:
-            date = clean_text(raw_date)[:10]
         title = clean_text(f.get('活动主题'))
-        desc = clean_text(f.get('主题描述'))
-        speaker_ids = f.get('主讲老师') or []
-        if isinstance(speaker_ids, dict):
-            speaker_ids = [speaker_ids]
-        speaker = ''
-        for sid in speaker_ids:
-            rid = sid.get('id') if isinstance(sid, dict) else str(sid)
-            if rid in teachers:
-                speaker = teachers[rid]
-                break
-        if not title or '待定' in title:
+        date = parse_date(f.get('活动日期'))
+        if not title or '待定' in title or len(date) != 10:
             continue
-        if len(date) != 10:
-            continue
+
+        # 主讲老师：关联字段通常自带 text / text_arr，也可回退讲师表 record_id
+        speaker_field = f.get('主讲老师') or []
+        if isinstance(speaker_field, dict):
+            speaker_field = [speaker_field]
+        speaker = clean_text(speaker_field)
+        record_ids = []
+        for item in speaker_field:
+            if isinstance(item, dict):
+                record_ids.extend(item.get('record_ids') or [])
+                if item.get('id'):
+                    record_ids.append(item['id'])
+        if not speaker:
+            for rid in record_ids:
+                if teachers.get(rid):
+                    speaker = teachers[rid]
+                    break
+
+        # 分享人简介：优先活动表的「单选w」，为空则回退讲师表「介绍」
+        speaker_bio = clean_text(f.get('单选w'))
+        if not speaker_bio:
+            for rid in record_ids:
+                if teacher_bios.get(rid):
+                    speaker_bio = teacher_bios[rid]
+                    break
+
         events.append({
-            'issue': issue,
+            'issue': clean_text(f.get('活动期数')),
             'date': date,
             'title': title,
-            'desc': desc,
+            'desc': clean_text(f.get('主题描述')),
             'speaker': speaker,
+            'speakerBio': speaker_bio,
+            'time': clean_text(f.get('活动时间')) or DEFAULT_TIME,
         })
 
     events.sort(key=lambda x: x['date'], reverse=True)
@@ -144,7 +169,6 @@ def main():
         raise RuntimeError('Cannot locate events array')
     old_events, consume = json.JSONDecoder().raw_decode(html[arr_start:])
     arr_end = arr_start + consume
-    old_block = html[arr_start:arr_end]
 
     if not teacher_table_ok and isinstance(old_events, list):
         old_speakers = {}
@@ -156,14 +180,22 @@ def main():
                 ev['speaker'] = old_speakers.get((ev['issue'], ev['date']), '')
 
     new_block = json.dumps(events, ensure_ascii=False, indent=1)
-    if new_block == old_block:
+    new_html = html[:arr_start] + new_block + html[arr_end:]
+
+    # 清理 GPT 版里硬编码的第24期修正语句，保证所有活动数据均来自飞书
+    lines = new_html.splitlines(keepends=True)
+    lines = [ln for ln in lines if not ln.startswith("const latest=events.find(")]
+    new_html = ''.join(lines)
+
+    if new_html == html:
         print(f'Up to date: {len(events)} events, no change written.')
         return
 
-    new_html = html[:arr_start] + new_block + html[arr_end:]
     with open(INDEX_PATH, 'w', encoding='utf-8') as fp:
         fp.write(new_html)
-    print(f'Updated index.html: {len(events)} events; newest={events[0]["date"]} {events[0]["title"]}; oldest={events[-1]["date"]}')
+    print(f'Updated {INDEX_PATH}: {len(events)} events; with speaker={sum(1 for e in events if e["speaker"])}, '
+          f'with bio={sum(1 for e in events if e["speakerBio"])}; '
+          f'newest={events[0]["date"]} {events[0]["title"]}; oldest={events[-1]["date"]}')
 
 
 if __name__ == '__main__':
