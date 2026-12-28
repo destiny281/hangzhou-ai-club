@@ -80,11 +80,16 @@ def clean_text(value):
 def main():
     token = get_token()
     teachers = {}
-    for rec in fetch_records(token, TEACHER_TABLE):
-        f = rec.get('fields') or {}
-        name = clean_text(f.get('讲师姓名')) or clean_text(f.get('姓名'))
-        if name:
-            teachers[rec['record_id']] = name
+    teacher_table_ok = True
+    try:
+        for rec in fetch_records(token, TEACHER_TABLE):
+            f = rec.get('fields') or {}
+            name = clean_text(f.get('讲师姓名')) or clean_text(f.get('姓名'))
+            if name:
+                teachers[rec['record_id']] = name
+    except RuntimeError as exc:
+        teacher_table_ok = False
+        print(f'WARNING: teacher table unavailable ({exc}); keeping existing speaker names.', file=sys.stderr)
 
     events = []
     for rec in fetch_records(token, ACTIVITY_TABLE):
@@ -129,9 +134,18 @@ def main():
     arr_start = html.find('[', start)
     if arr_start < 0:
         raise RuntimeError('Cannot locate events array')
-    _, arr_end = json.JSONDecoder().raw_decode(html[arr_start:])
-    arr_end += arr_start
+    old_events, consume = json.JSONDecoder().raw_decode(html[arr_start:])
+    arr_end = arr_start + consume
     old_block = html[arr_start:arr_end]
+
+    if not teacher_table_ok and isinstance(old_events, list):
+        old_speakers = {}
+        for ev in old_events:
+            if isinstance(ev, dict) and ev.get('issue') and ev.get('date'):
+                old_speakers[(ev['issue'], ev['date'])] = ev.get('speaker') or ''
+        for ev in events:
+            if not ev['speaker']:
+                ev['speaker'] = old_speakers.get((ev['issue'], ev['date']), '')
 
     new_block = json.dumps(events, ensure_ascii=False, indent=1)
     if new_block == old_block:
